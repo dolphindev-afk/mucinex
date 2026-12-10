@@ -1,0 +1,128 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>LuminSDK bridge</title>
+  <style>
+    html, body, #games {
+      width: 1px;
+      height: 1px;
+      margin: 0;
+      overflow: hidden;
+    }
+
+    #games {
+      position: fixed;
+      top: 0;
+      left: -10000px;
+    }
+  </style>
+</head>
+<body>
+  <div id="games" aria-hidden="true"></div>
+  <script>
+    const localHosts = new Set(["127.0.0.1", "localhost"]);
+    const params = new URLSearchParams(location.search);
+    const parentOriginValue = params.get("parentOrigin");
+    let parentOrigin = "";
+    let gamesById = new Set();
+
+    try {
+      const parentUrl = new URL(parentOriginValue);
+      if (
+        parentUrl.protocol !== "http:" ||
+        !localHosts.has(parentUrl.hostname) ||
+        parentUrl.port !== location.port ||
+        parentUrl.origin === location.origin
+      ) {
+        throw new Error("Unsupported local app origin");
+      }
+      parentOrigin = parentUrl.origin;
+    } catch {
+      document.querySelector("#games").textContent = "The LuminSDK bridge requires the local app server.";
+    }
+
+    function send(payload) {
+      if (parentOrigin) window.parent.postMessage(payload, parentOrigin);
+    }
+
+    function sendError(message) {
+      send({ type: "error", message });
+    }
+
+    window.addEventListener("message", async (event) => {
+      if (event.source !== window.parent || event.origin !== parentOrigin) return;
+      const payload = event.data;
+      if (
+        !payload ||
+        payload.type !== "launch" ||
+        typeof payload.id !== "string" ||
+        !Number.isInteger(payload.requestId) ||
+        !gamesById.has(payload.id)
+      ) {
+        return;
+      }
+
+      try {
+        const result = await Lumin.getGameUrl(payload.id);
+        if (!result || typeof result.url !== "string") throw new Error("Missing game URL");
+        send({ type: "launch", requestId: payload.requestId, id: payload.id, url: result.url });
+      } catch {
+        send({ type: "launch-error", requestId: payload.requestId });
+      }
+    });
+
+    async function initializeSdk() {
+      let initializationError = null;
+      try {
+        await Lumin.init({ container: "#games", theme: "light" });
+      } catch (error) {
+        initializationError = error;
+      }
+
+      try {
+        const result = await Lumin.getGames({ page: 1, limit: 2000 });
+        if (
+          !result ||
+          !Array.isArray(result.games) ||
+          !Number.isInteger(result.total) ||
+          result.games.length !== result.total
+        ) {
+          throw new Error("LuminSDK returned an incomplete catalog");
+        }
+
+        const games = await Promise.all(result.games.map(async (game) => {
+          if (
+            !game ||
+            typeof game.id !== "string" ||
+            typeof game.name !== "string" ||
+            typeof game.image_token !== "string"
+          ) {
+            throw new Error("LuminSDK returned invalid game data");
+          }
+          const cover = await Lumin.getImageUrl(game.image_token);
+          if (typeof cover !== "string") throw new Error("LuminSDK returned an invalid logo URL");
+          return { id: game.id, name: game.name, cover };
+        }));
+        gamesById = new Set(games.map((game) => game.id));
+        send({ type: "catalog", total: result.total, games });
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error);
+        const initializationDetail = initializationError instanceof Error
+          ? ` SDK initialization also failed: ${initializationError.message}`
+          : "";
+        sendError(`The LuminSDK catalog could not be loaded: ${detail}${initializationDetail}`);
+      }
+    }
+
+    if (parentOrigin) {
+      const sdk = document.createElement("script");
+      sdk.src = "https://cdn.jsdelivr.net/gh/luminsdk/script@latest/lumin.min.js";
+      sdk.addEventListener("load", initializeSdk, { once: true });
+      sdk.addEventListener("error", () => sendError("The LuminSDK script could not be loaded."), { once: true });
+      document.head.append(sdk);
+    }
+  </script>
+</body>
+</html>
